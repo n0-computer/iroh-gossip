@@ -47,7 +47,7 @@ derive_more = { version = "2.1.1", features = [
 hex = "0.4.3"
 indexmap = "2.14"
 iroh-metrics = { version = "1.0.2", default-features = false }
-iroh-base = { version = "1", default-features = false, features = ["key"] }
+iroh-base = { version = "1.7", default-features = false, features = ["key"] }
 n0-future = "0.3"
 postcard = { version = "1", default-features = false, features = [
     "alloc",
@@ -59,7 +59,7 @@ rustc-hash = "2.1"
 serde = { version = "1.0.229", features = ["derive"] }
 
 # net dependencies (optional)
-iroh = { version = "1.4", default-features = false, optional = true }
+iroh = { version = "1.7", default-features = false, optional = true }
 tokio = { version = "1.54", optional = true, features = ["io-util", "sync"] }
 tokio-util = { version = "0.7.20", optional = true, features = ["codec"] }
 tracing = "0.1"
@@ -91,10 +91,10 @@ tokio = { version = "1", features = [
 ] }
 clap = { version = "4", features = ["derive"] }
 futures-concurrency = "7.7.1"
-iroh = { version = "1", default-features = false, features = [
+iroh = { version = "1.7", default-features = false, features = [
     "metrics",
     "test-utils",
-    "tls-ring"
+    "tls-ring-ml-kem"
 ] }
 testresult = "0.4.2"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
