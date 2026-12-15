@@ -666,6 +666,11 @@ impl<PI: PeerIdentity> State<PI> {
         // and notify peer about this.
         if self.received_messages.contains_key(&message.id) {
             debug!(hash = %message.id.fmt_short(), "Received duplicate message... ignoring");
+            // A neighbor message is no hop of the tree, so its duplicate says
+            // nothing about the tree's shape.
+            if message.scope == DeliveryScope::Neighbors {
+                return;
+            }
             if self.on_late_graft_reply(sender, &message, io) {
                 return;
             }
@@ -1025,9 +1030,15 @@ impl<PI: PeerIdentity> State<PI> {
     /// A peer whose queue dropped the message gets it announced later.
     fn eager_push(&mut self, gossip: &Gossip, sender: &PI, skip: &[PI], io: &mut impl IO<PI>) {
         let mut dropped = Vec::new();
+        // A neighbor message goes to every neighbor, as it has no lazy push.
+        let lazy = match gossip.scope {
+            DeliveryScope::Neighbors => Some(&self.lazy_push_peers),
+            DeliveryScope::Swarm(_) => None,
+        };
         for peer in self
             .eager_push_peers
             .iter()
+            .chain(lazy.into_iter().flatten())
             .filter(|peer| **peer != self.me && *peer != sender && !skip.contains(peer))
         {
             if io.send(*peer, Message::Gossip(gossip.clone())).is_some() {
@@ -1209,6 +1220,57 @@ mod test {
             )),
             "pruned a non-neighbor through the optimization: {io:?}"
         );
+    }
+
+    /// A neighbor that sends our own broadcast back to its neighbors stays an eager peer.
+    ///
+    /// An application that repairs state by resending what it holds to its
+    /// neighbors sends each peer its own messages too. Pruning on those turns
+    /// every link lazy, and a broadcast right before leaving the topic is then
+    /// only announced, never pushed.
+    #[test]
+    fn neighbor_duplicate_keeps_the_sender_eager() {
+        let (mut state, _io) = broadcast_to_2(b"mine", Scope::Swarm, Drops::Nothing);
+        let mut io = VecDeque::new();
+        let echo = Gossip {
+            scope: DeliveryScope::Neighbors,
+            ..gossip(b"mine", 0)
+        };
+        state.handle(
+            InEvent::RecvMessage(2, Message::Gossip(echo)),
+            Instant::now(),
+            &mut io,
+        );
+        assert!(
+            state.eager_push_peers.contains(&2),
+            "the neighbor turned lazy"
+        );
+        assert!(
+            !sent_to(&io, 2).contains(&Message::Prune),
+            "the neighbor was pruned"
+        );
+    }
+
+    /// A neighbor broadcast reaches lazy neighbors too, as nothing announces it later.
+    #[test]
+    fn neighbor_broadcast_reaches_lazy_peers() {
+        let mut state = State::new(1u32, Config::default(), 1024);
+        state.on_neighbor_up(2);
+        state.on_neighbor_up(3);
+        state.handle(
+            InEvent::RecvMessage(3, Message::Prune),
+            Instant::now(),
+            &mut VecDeque::new(),
+        );
+        assert!(state.lazy_push_peers.contains(&3));
+        let mut io = VecDeque::new();
+        state.handle(
+            InEvent::Broadcast(Bytes::from_static(b"repair"), Scope::Neighbors),
+            Instant::now(),
+            &mut io,
+        );
+        assert!(pushed_to(&io, 2).is_some(), "the eager neighbor missed it");
+        assert!(pushed_to(&io, 3).is_some(), "the lazy neighbor missed it");
     }
 
     /// Returns the Plumtree messages in `io` to `peer`.
