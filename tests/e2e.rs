@@ -1188,3 +1188,44 @@ async fn broadcast_of_the_content_limit_arrives() -> Result {
     )
     .await
 }
+
+/// A peer filter closes one topic to a peer, and leaves the link of another topic alone.
+#[tokio::test(flavor = "multi_thread")]
+#[traced_test]
+async fn peer_filter_drops_a_neighbor_of_one_topic() -> Result {
+    let lookup = MemoryLookup::new();
+    let (a, b) = (Node::spawn(&lookup).await?, Node::spawn(&lookup).await?);
+    let (limited, open) = (topic("limited"), topic("open"));
+    let admitted = Arc::new(AtomicBool::new(false));
+    let filter = {
+        let (admitted, b) = (admitted.clone(), b.id());
+        move |peer: &EndpointId| *peer != b || admitted.load(Ordering::Relaxed)
+    };
+    let opts = JoinOptions::with_bootstrap([]).with_peer_filter(filter);
+    let (tx, rx) = a.gossip.subscribe_with_opts(limited, opts).await?.split();
+    let mut a_limited = Sub { tx, rx };
+    let mut a_open = Sub::new(&a, open, vec![]).await?;
+    let mut b_open = Sub::join(&b, open, vec![a.id()]).await?;
+    a_open.neighbor_up(b.id()).await?;
+    let mut b_limited = Sub::new(&b, limited, vec![a.id()]).await?;
+    sleep(Duration::from_secs(1)).await;
+    assert!(!a_limited.rx.is_joined(), "a refused peer is a neighbor");
+
+    admitted.store(true, Ordering::Relaxed);
+    a_limited.tx.recheck_peers().await?;
+    a_limited.neighbor_up(b.id()).await?;
+    b_limited.neighbor_up(a.id()).await?;
+
+    admitted.store(false, Ordering::Relaxed);
+    a_limited.tx.recheck_peers().await?;
+    a_limited.neighbor_down(b.id()).await?;
+    b_limited.neighbor_down(a.id()).await?;
+    let content = Bytes::from_static(b"still here");
+    a_open.tx.broadcast(content.clone()).await?;
+    b_open
+        .wait(
+            PROMPT,
+            |e| matches!(e, Event::Received(m) if m.content == content),
+        )
+        .await
+}

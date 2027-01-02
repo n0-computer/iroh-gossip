@@ -62,7 +62,7 @@ pub mod sim;
 
 pub use self::{
     hyparview::Config as MembershipConfig,
-    peer::{PeerData, PeerIdentity},
+    peer::{PeerData, PeerFilter, PeerIdentity},
     plumtree::{Config as BroadcastConfig, DeliveryScope, Scope},
     state::{InEvent, Message, State, Timer, TopicId, IO},
     topic::{Command, Config, Event},
@@ -112,12 +112,20 @@ impl<PI> From<(PI, Option<PeerData>)> for PeerInfo<PI> {
 
 #[cfg(all(test, feature = "test-utils"))]
 mod test {
-    use std::{collections::HashSet, env, fmt, str::FromStr};
+    use std::{
+        collections::HashSet,
+        env, fmt,
+        str::FromStr,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+    };
 
     use n0_tracing_test::traced_test;
     use rand::{rngs::ChaCha12Rng, SeedableRng};
 
-    use super::{Command, Config, Event};
+    use super::{Command, Config, Event, PeerFilter};
     use crate::proto::{
         sim::{LatencyConfig, Network, NetworkConfig},
         Scope, TopicId,
@@ -308,6 +316,89 @@ mod test {
         }));
         assert_eq!(all_conns, HashSet::from_iter([0, 1, 2]));
         assert!(network.check_synchronicity());
+    }
+
+    /// A filter refuses a peer until the flag is set.
+    fn refuse_until(flag: &Arc<AtomicBool>, refused: u64) -> Command<u64> {
+        let flag = flag.clone();
+        Command::SetPeerFilter(PeerFilter::new(move |peer| {
+            *peer != refused || flag.load(Ordering::Relaxed)
+        }))
+    }
+
+    /// Nodes with a filter keep a peer out until the filter admits it, and drop it after.
+    #[test]
+    #[traced_test]
+    fn peer_filter_follows_its_answer() {
+        let rng = ChaCha12Rng::seed_from_u64(read_var("SEED", 0));
+        let network_config = NetworkConfig {
+            proto: Config::default(),
+            latency: LatencyConfig::default_static(),
+        };
+        let mut network = Network::new(network_config, rng);
+        (0..3).for_each(|i| network.insert(i));
+        let t: TopicId = [0u8; 32].into();
+        let admitted = Arc::new(AtomicBool::new(false));
+        for i in 0..2 {
+            network.command(i, t, refuse_until(&admitted, 2));
+        }
+        network.command(0, t, Command::Join(vec![]));
+        network.command(1, t, Command::Join(vec![0]));
+        network.command(2, t, Command::Join(vec![0, 1]));
+        network.run_trips(5);
+        assert_eq!(network.conns(), vec![(0, 1)]);
+        assert!(network.events().all(|(peer, _, _)| peer != 2));
+
+        // The peers that turned it away let it in, without a new join from it.
+        admitted.store(true, Ordering::Relaxed);
+        network.command(0, t, Command::RecheckPeers);
+        network.command(1, t, Command::RecheckPeers);
+        network.run_trips(3);
+        assert_eq!(network.conns(), vec![(0, 1), (0, 2), (1, 2)]);
+        network.events().for_each(drop);
+
+        // A refused neighbor gets nothing, also before the nodes check their peers again.
+        admitted.store(false, Ordering::Relaxed);
+        let payload = Command::Broadcast(b"secret".as_slice().into(), Scope::Swarm);
+        network.command(0, t, payload);
+        network.run_trips(3);
+        assert!(network.events().all(|(peer, _, _)| peer != 2));
+        network.command(0, t, Command::RecheckPeers);
+        network.command(1, t, Command::RecheckPeers);
+        network.run_trips(3);
+        let expected = sort(vec![
+            (0, t, Event::NeighborDown(2)),
+            (1, t, Event::NeighborDown(2)),
+            (2, t, Event::NeighborDown(0)),
+            (2, t, Event::NeighborDown(1)),
+        ]);
+        assert_eq!(network.events_sorted(), expected);
+        assert_eq!(network.neighbors(&0, &t), Some(vec![1]));
+        assert_eq!(network.neighbors(&2, &t), Some(vec![]));
+    }
+
+    /// A join of a refused peer goes out once the filter admits it.
+    #[test]
+    #[traced_test]
+    fn peer_filter_holds_a_join_back() {
+        let rng = ChaCha12Rng::seed_from_u64(read_var("SEED", 0));
+        let network_config = NetworkConfig {
+            proto: Config::default(),
+            latency: LatencyConfig::default_static(),
+        };
+        let mut network = Network::new(network_config, rng);
+        (0..2).for_each(|i| network.insert(i));
+        let t: TopicId = [0u8; 32].into();
+        let admitted = Arc::new(AtomicBool::new(false));
+        network.command(1, t, Command::Join(vec![]));
+        network.command(0, t, refuse_until(&admitted, 1));
+        network.command(0, t, Command::Join(vec![1]));
+        network.run_trips(5);
+        assert!(network.conns().is_empty());
+        admitted.store(true, Ordering::Relaxed);
+        network.command(0, t, Command::RecheckPeers);
+        network.run_trips(3);
+        assert_eq!(network.conns(), vec![(0, 1)]);
     }
 
     fn read_var<T: FromStr<Err: fmt::Display + fmt::Debug>>(name: &str, default: T) -> T {

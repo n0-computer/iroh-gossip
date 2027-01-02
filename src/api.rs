@@ -13,7 +13,10 @@ use n0_future::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::{proto, Error};
+use crate::{
+    proto::{self, PeerFilter},
+    Error,
+};
 
 /// Default channel capacity for topic subscription channels (one per topic)
 const TOPIC_EVENTS_DEFAULT_CAP: usize = 2048;
@@ -116,6 +119,21 @@ impl GossipSender {
     pub async fn join_peers(&self, peers: Vec<EndpointId>) -> Result<(), Error> {
         self.send(Command::JoinPeers(peers)).await?;
         Ok(())
+    }
+
+    /// Applies a changed answer of the peer filter of the topic to the peers we know.
+    ///
+    /// Call this after the answer of the function passed to [`JoinOptions::with_peer_filter`]
+    /// changed for any peer. The node drops the neighbors that may no longer be on the topic, and
+    /// tells them that it is not on the topic. Of the peers that now may be on the topic, it lets
+    /// in the ones that it turned away before, and joins the ones that it was asked to join. A
+    /// topic without a filter ignores the call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] if the gossip actor stopped.
+    pub async fn recheck_peers(&self) -> Result<(), Error> {
+        self.send(Command::RecheckPeers).await
     }
 
     async fn send(&self, command: Command) -> Result<(), Error> {
@@ -363,6 +381,8 @@ pub(crate) enum Command {
     BroadcastNeighbors(#[debug("Bytes({})", _0.len())] Bytes),
     /// Connects to a set of peers.
     JoinPeers(Vec<EndpointId>),
+    /// Asks the peer filter again about each known peer.
+    RecheckPeers,
 }
 
 impl Command {
@@ -390,6 +410,8 @@ pub struct JoinOptions {
     /// After a `Lagged`, the neighbors that [`GossipReceiver::neighbors`] reports can be wrong.
     /// If you need the exact state, subscribe again.
     pub subscription_capacity: usize,
+    /// Which peers may be on the topic, see [`Self::with_peer_filter`].
+    pub(crate) peer_filter: Option<PeerFilter<EndpointId>>,
 }
 
 impl Default for JoinOptions {
@@ -405,12 +427,37 @@ impl JoinOptions {
         Self {
             bootstrap: endpoints.into_iter().collect(),
             subscription_capacity: TOPIC_EVENTS_DEFAULT_CAP,
+            peer_filter: None,
         }
     }
 
     /// Sets the number of events that a subscription buffers, see [`Self::subscription_capacity`].
     pub fn with_subscription_capacity(mut self, capacity: usize) -> Self {
         self.subscription_capacity = capacity;
+        self
+    }
+
+    /// Limits the topic to the peers for which `admits` returns `true`.
+    ///
+    /// Towards every other peer, the node behaves as if it were not on the topic: it answers a
+    /// join with a disconnect, takes no messages from the peer, and sends it none. It never dials
+    /// the peer for this topic, and does not pass its address on. The connection to the peer stays
+    /// open if another topic uses it.
+    ///
+    /// The node does not enforce this for the swarm: a neighbor without the same filter can still
+    /// pass messages on to any peer.
+    ///
+    /// The node calls `admits` for each message on the topic, from the task that runs all topics.
+    /// So `admits` must be fast, and must not block. The answer may change at any time. After a
+    /// change, call [`GossipSender::recheck_peers`].
+    ///
+    /// The filter belongs to the topic. If the node is on the topic already, the filter replaces
+    /// the former one. A later subscription without a filter keeps it.
+    pub fn with_peer_filter(
+        mut self,
+        admits: impl Fn(&EndpointId) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.peer_filter = Some(PeerFilter::new(admits));
         self
     }
 }

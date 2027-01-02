@@ -327,8 +327,11 @@ impl<PI: PeerIdentity, R: Rng + SeedableRng> State<PI, R> {
 
         match event {
             InEventMapped::TopicEvent(topic, event) => {
-                // when receiving a join command, initialize state if it doesn't exist
-                if matches!(&event, topic::InEvent::Command(Command::Join(_peers))) {
+                // when receiving a join command or a peer filter, initialize state if it doesn't exist
+                if matches!(
+                    &event,
+                    topic::InEvent::Command(Command::Join(_) | Command::SetPeerFilter(_))
+                ) {
                     if let hash_map::Entry::Vacant(e) = self.states.entry(topic) {
                         self.next_instance += 1;
                         self.instances.insert(topic, self.next_instance);
@@ -428,7 +431,7 @@ pub(crate) mod tests {
     use rand::rngs::StdRng;
 
     use super::*;
-    use crate::proto::{hyparview, plumtree};
+    use crate::proto::{hyparview, plumtree, PeerFilter};
 
     /// An output of the protocol state, as a value, for the tests.
     ///
@@ -722,5 +725,38 @@ pub(crate) mod tests {
         assert!(InEvent::<u32>::Command(topic, Command::Quit).may_affect_membership());
         let broadcast = Command::Broadcast(bytes::Bytes::from_static(b"x"), plumtree::Scope::Swarm);
         assert!(!InEvent::<u32>::Command(topic, broadcast).may_affect_membership());
+    }
+
+    /// A refused peer that an admitted peer introduces enters no view and is not passed on.
+    #[test]
+    fn peer_filter_refuses_introduced_peers() {
+        let topic = TopicId::from([0u8; 32]);
+        let mut state = State::new(
+            0u32,
+            PeerData::default(),
+            Config::default(),
+            StdRng::seed_from_u64(1),
+        );
+        let filter = PeerFilter::new(|peer| *peer != 9);
+        run(
+            &mut state,
+            InEvent::Command(topic, Command::SetPeerFilter(filter)),
+        );
+        let recv = |message| InEvent::RecvMessage(1, Message { topic, message });
+        let swarm = topic::Message::Swarm;
+        run(&mut state, recv(swarm(hyparview::Message::test_neighbor())));
+        for message in [
+            hyparview::Message::test_shuffle_reply_with(vec![9, 2]),
+            hyparview::Message::test_shuffle(9, 0),
+            hyparview::Message::test_forward_join(9, 0),
+        ] {
+            let out = run(&mut state, recv(swarm(message)));
+            let to_refused = (out.iter()).any(|e| matches!(e, OutEvent::SendMessage(9, _)));
+            assert!(!to_refused, "sent to a refused peer: {out:?}");
+        }
+        let swarm = &state.state(&topic).unwrap().swarm;
+        assert!(swarm.active_view.contains(&1));
+        assert!(!swarm.passive_view.contains(&9) && !swarm.wants_connection(&9));
+        assert!(swarm.passive_view.contains(&2) || swarm.wants_connection(&2));
     }
 }
