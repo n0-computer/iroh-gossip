@@ -13,7 +13,7 @@ use super::{
     hyparview::{self, InEvent as SwarmIn},
     plumtree::{self, GossipEvent, InEvent as GossipIn, Scope},
     state::MessageKind,
-    PeerData, PeerIdentity, DEFAULT_MAX_MESSAGE_SIZE,
+    PeerData, PeerFilter, PeerIdentity, DEFAULT_MAX_MESSAGE_SIZE,
 };
 use crate::proto::MIN_MAX_MESSAGE_SIZE;
 
@@ -184,6 +184,12 @@ pub enum Command<PI> {
     Join(Vec<PI>),
     /// Broadcast a message for this topic.
     Broadcast(#[debug("<{}b>", _0.len())] Bytes, Scope),
+    /// Limit this topic to the peers that the filter admits, and prepare the state.
+    ///
+    /// It replaces the former filter. Peers that it does not admit are dropped.
+    SetPeerFilter(PeerFilter<PI>),
+    /// Apply a changed answer of the peer filter to the peers we know.
+    RecheckPeers,
     /// Leave this topic and drop all state.
     Quit,
 }
@@ -247,6 +253,22 @@ impl<PI: PeerIdentity, R: Rng> State<PI, R> {
 
     /// Handles an incoming event, and puts what it does into `io`.
     pub fn handle(&mut self, event: InEvent<PI>, now: Instant, io: &mut impl IO<PI>) {
+        let io = &mut FilterIO {
+            io,
+            filter: self.swarm.peer_filter.clone(),
+        };
+        let event = match event {
+            InEvent::RecvMessage(from, message) if !self.swarm.admits(&from) => {
+                // Like a node off the topic, we leave Plumtree messages without an answer.
+                if let Message::Swarm(message) = message {
+                    let gossip = &mut self.gossip;
+                    self.swarm
+                        .turn_away(from, message, &mut SwarmIO { io, gossip });
+                }
+                return;
+            }
+            event => event,
+        };
         let swarm = &mut self.swarm;
         // The membership layer writes through the wrapper. The broadcast layer writes to `io`
         // directly.
@@ -265,6 +287,12 @@ impl<PI: PeerIdentity, R: Rng> State<PI, R> {
                     io.gossip
                         .handle(GossipIn::Broadcast(data, scope), now, io.io)
                 }
+                Command::SetPeerFilter(filter) => {
+                    io.io.filter = Some(filter.clone());
+                    swarm.peer_filter = Some(filter);
+                    swarm.handle(SwarmIn::RecheckPeers, &mut io);
+                }
+                Command::RecheckPeers => swarm.handle(SwarmIn::RecheckPeers, &mut io),
                 Command::Quit => {
                     // The quit empties the active view without a `NeighborDown`.
                     for peer in swarm.active_view.iter() {
@@ -334,6 +362,37 @@ impl<PI: PeerIdentity, R: Rng> State<PI, R> {
     #[cfg(any(test, feature = "experimental-proto-internals"))]
     pub fn has_active_peers(&self) -> bool {
         !self.swarm.active_view.is_empty()
+    }
+}
+
+/// The IO of both layers: it drops what goes to a peer that the peer filter refuses.
+///
+/// A `Disconnect` still goes out.
+struct FilterIO<'a, PI, E> {
+    io: &'a mut E,
+    filter: Option<PeerFilter<PI>>,
+}
+
+impl<PI: PeerIdentity, E: IO<PI>> IO<PI> for FilterIO<'_, PI, E> {
+    fn send(&mut self, peer: PI, message: impl Into<Message<PI>>) -> Option<Message<PI>> {
+        let message = message.into();
+        let admitted = self.filter.as_ref().is_none_or(|f| f.admits(&peer));
+        if !admitted && !message.is_disconnect() {
+            return None;
+        }
+        self.io.send(peer, message)
+    }
+
+    fn emit(&mut self, event: Event<PI>) {
+        self.io.emit(event);
+    }
+
+    fn schedule(&mut self, delay: Duration, timer: impl Into<Timer<PI>>) {
+        self.io.schedule(delay, timer);
+    }
+
+    fn peer_data(&mut self, peer: PI, data: PeerData) {
+        self.io.peer_data(peer, data);
     }
 }
 

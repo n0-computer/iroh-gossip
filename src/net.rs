@@ -19,7 +19,7 @@ use self::{
 use crate::{
     api::{Command, Event, GossipTopic, JoinOptions},
     metrics::Metrics,
-    proto::{self, BroadcastConfig, MembershipConfig, TopicId},
+    proto::{self, BroadcastConfig, MembershipConfig, PeerFilter, TopicId},
     Error,
 };
 
@@ -86,6 +86,7 @@ enum ToActor {
 struct Join {
     topic_id: TopicId,
     bootstrap: BTreeSet<EndpointId>,
+    peer_filter: Option<PeerFilter<EndpointId>>,
     events_tx: mpsc::Sender<Event>,
     commands_rx: mpsc::Receiver<Command>,
     /// The actor answers once it registered the topic and applied the join.
@@ -345,6 +346,7 @@ impl Gossip {
             .send(ToActor::Join(Join {
                 topic_id,
                 bootstrap: opts.bootstrap,
+                peer_filter: opts.peer_filter,
                 events_tx,
                 commands_rx,
                 registered: registered_tx,

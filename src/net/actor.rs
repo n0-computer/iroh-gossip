@@ -335,6 +335,7 @@ impl Actor {
                         ProtoCommand::Broadcast(message, Scope::Neighbors)
                     }
                     Command::JoinPeers(peers) => ProtoCommand::Join(peers),
+                    Command::RecheckPeers => ProtoCommand::RecheckPeers,
                 };
                 self.handle_in_event(proto::InEvent::Command(topic, command), Instant::now());
             }
@@ -465,6 +466,7 @@ impl Actor {
         let Join {
             topic_id,
             bootstrap,
+            peer_filter,
             events_tx,
             commands_rx,
             registered,
@@ -486,6 +488,10 @@ impl Actor {
         self.command_rx.insert(topic_id, commands_rx);
         *command_receivers += 1;
 
+        if let Some(filter) = peer_filter {
+            let command = ProtoCommand::SetPeerFilter(filter);
+            self.handle_in_event(InEvent::Command(topic_id, command), now);
+        }
         self.handle_in_event(
             InEvent::Command(
                 topic_id,

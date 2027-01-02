@@ -6,7 +6,7 @@
 //! [paper]: https://asc.di.fct.unl.pt/~jleitao/pdf/dsn07-leitao.pdf
 //! [impl]: https://gist.github.com/Horusiath/84fac596101b197da0546d1697580d99
 
-use std::collections::{hash_map, HashMap, HashSet, VecDeque};
+use std::collections::{hash_map, BTreeSet, HashMap, HashSet, VecDeque};
 
 use derive_more::{From, Sub};
 use n0_future::time::Duration;
@@ -17,7 +17,7 @@ use tracing::debug;
 use super::{
     topic::{Event, IO},
     util::IndexSet,
-    PeerData, PeerIdentity, PeerInfo,
+    PeerData, PeerFilter, PeerIdentity, PeerInfo,
 };
 
 /// Delay before the first shuffle.
@@ -76,6 +76,9 @@ const MAX_BOOTSTRAP_PEERS: usize = 8;
 /// Maximum number of recent neighbors a topic remembers for a rejoin.
 const MAX_RECENT_NEIGHBORS: usize = 8;
 
+/// Maximum number of peers a topic remembers that the peer filter turned away.
+const MAX_TURNED_AWAY: usize = 32;
+
 /// Input event for HyParView
 #[derive(Debug)]
 pub enum InEvent<PI> {
@@ -89,6 +92,8 @@ pub enum InEvent<PI> {
     RequestJoin(PI),
     /// Update the peer data that is transmitted on join requests.
     UpdatePeerData(PeerData),
+    /// Ask the peer filter again about each peer we know.
+    RecheckPeers,
     /// Quit the swarm, informing peers about us leaving.
     Quit,
 }
@@ -183,6 +188,17 @@ impl<PI> Message<PI> {
         Message::Disconnect(Disconnect {
             alive: true,
             _respond: false,
+        })
+    }
+
+    /// Returns a forwarded join of `peer` without data, for tests outside this module.
+    pub(crate) fn test_forward_join(peer: PI, ttl: u16) -> Self {
+        Message::ForwardJoin(ForwardJoin {
+            peer: PeerInfo {
+                id: peer,
+                data: None,
+            },
+            ttl: Ttl(ttl),
         })
     }
 
@@ -389,6 +405,8 @@ pub struct State<PI, RG = ThreadRng> {
     next_neighbor_request: u64,
     /// Joins awaiting their one retry, limited to the retained bootstrap peers.
     pending_joins: HashMap<PI, u64>,
+    /// The bootstrap peers to join once the peer filter admits them.
+    waiting_joins: BTreeSet<PI>,
     next_join: u64,
     /// The opaque user peer data we received for other peers
     peer_data: HashMap<PI, PeerData>,
@@ -404,6 +422,15 @@ pub struct State<PI, RG = ThreadRng> {
     refused: HashSet<PI>,
     /// How many more requests a refill may send, see [`RefillLimit`].
     refill: RefillLimit,
+    /// Which peers may be on the topic. `None` admits all.
+    ///
+    /// The views, the pending requests, and the recent neighbors hold no peer that it refused when
+    /// last asked. The topic state drops what we send to a peer that it refuses.
+    pub(crate) peer_filter: Option<PeerFilter<PI>>,
+    /// The latest peers that asked to be a neighbor while the filter refused them, oldest first.
+    ///
+    /// They join once it admits them. See [`MAX_TURNED_AWAY`].
+    turned_away: VecDeque<PeerInfo<PI>>,
 }
 
 impl<PI, RG> State<PI, RG>
@@ -429,11 +456,14 @@ where
             pending_neighbor_requests: Default::default(),
             next_neighbor_request: 0,
             pending_joins: Default::default(),
+            waiting_joins: Default::default(),
             next_join: 0,
             peer_data: Default::default(),
             alive_disconnect_peers: Default::default(),
             refused: Default::default(),
             refill: RefillLimit::Automatic,
+            peer_filter: None,
+            turned_away: Default::default(),
         }
     }
 
@@ -458,6 +488,7 @@ where
             InEvent::UpdatePeerData(data) => {
                 self.me_data = Some(data);
             }
+            InEvent::RecheckPeers => self.handle_recheck(io),
             InEvent::Quit => self.handle_quit(io),
         }
 
@@ -534,6 +565,81 @@ where
         }
     }
 
+    /// Returns whether `peer` may be on the topic.
+    pub(crate) fn admits(&self, peer: &PI) -> bool {
+        *peer == self.me || self.peer_filter.as_ref().is_none_or(|f| f.admits(peer))
+    }
+
+    /// Answers a message from a peer that may not be on the topic as if we were not on it.
+    pub(crate) fn turn_away(&mut self, from: PI, message: Message<PI>, io: &mut impl IO<PI>) {
+        self.turned_away.retain(|known| known.id != from);
+        let data = match message {
+            Message::Disconnect(_) => return self.evict(from, io),
+            Message::Join(data) | Message::Neighbor(Neighbor { data, .. }) => Some(data),
+            _ => None,
+        };
+        if let Some(data) = data {
+            self.turned_away.push_back(PeerInfo { id: from, data });
+            if self.turned_away.len() > MAX_TURNED_AWAY {
+                self.turned_away.pop_front();
+            }
+        }
+        self.evict(from, io);
+        io.send(from, Message::left());
+    }
+
+    /// Forgets a peer that may not be on the topic, except as a bootstrap peer.
+    fn evict(&mut self, peer: PI, io: &mut impl IO<PI>) {
+        self.passive_view.remove(&peer);
+        self.pending_neighbor_requests.remove(&peer);
+        self.pending_joins.remove(&peer);
+        if self.bootstrap_peers.contains(&peer) {
+            self.waiting_joins.insert(peer);
+        }
+        self.refused.remove(&peer);
+        self.recent_neighbors.retain(|known| *known != peer);
+        self.remove_active(&peer, RemovalReason::NotAdmitted, io);
+        self.forget_peer(&peer);
+    }
+
+    /// Drops the peers that may no longer be on the topic, and lets in the ones that now may.
+    fn handle_recheck(&mut self, io: &mut impl IO<PI>) {
+        // Sorted, so that a run with a seed repeats.
+        let known: BTreeSet<PI> = (self.active_view.iter())
+            .chain(self.passive_view.iter())
+            .chain(self.pending_neighbor_requests.keys())
+            .chain(self.pending_joins.keys())
+            .chain(self.recent_neighbors.iter())
+            .copied()
+            .collect();
+        let (neighbors, others): (Vec<PI>, Vec<PI>) = known
+            .into_iter()
+            .filter(|peer| !self.admits(peer))
+            .partition(|peer| self.active_view.contains(peer));
+        // The neighbors go last, as each one that goes asks a passive peer to replace it.
+        for peer in others {
+            self.evict(peer, io);
+        }
+        for peer in neighbors {
+            self.evict(peer, io);
+            io.send(peer, Message::left());
+        }
+        for peer in std::mem::take(&mut self.turned_away) {
+            if !self.admits(&peer.id) {
+                self.turned_away.push_back(peer);
+            } else if !self.active_view.contains(&peer.id) {
+                self.on_join(peer.id, peer.data, io);
+            }
+        }
+        for peer in std::mem::take(&mut self.waiting_joins) {
+            if self.admits(&peer) {
+                self.handle_join(peer, io);
+            } else {
+                self.waiting_joins.insert(peer);
+            }
+        }
+    }
+
     /// Returns whether we want a connection to `peer`.
     ///
     /// That is the case for a neighbor, and for a peer whose reply to our
@@ -551,7 +657,13 @@ where
         if self.bootstrap_peers.len() > MAX_BOOTSTRAP_PEERS {
             if let Some(evicted) = self.bootstrap_peers.pop_front() {
                 self.pending_joins.remove(&evicted);
+                self.waiting_joins.remove(&evicted);
             }
+        }
+        if !self.admits(&peer) {
+            debug!(other = ?peer, "join: not admitted yet");
+            self.waiting_joins.insert(peer);
+            return;
         }
         // A neighbor would forward the Join to all its neighbors, which can
         // rewire the overlay for nothing.
@@ -689,6 +801,9 @@ where
 
     fn on_forward_join(&mut self, sender: PI, message: ForwardJoin<PI>, io: &mut impl IO<PI>) {
         let peer_id = message.peer.id;
+        if !self.admits(&peer_id) {
+            return;
+        }
         // If the peer is already in our active view, we renew our neighbor relationship.
         if self.active_view.contains(&peer_id) {
             self.insert_peer_info(message.peer, io);
@@ -777,7 +892,11 @@ where
     /// > greater than 1, the node will select a random node from its active view, different from the
     /// > one he received this shuffle message from, and simply forwards the Shuffle request.
     /// > Otherwise, node q accepts the Shuffle request and send back (p.8)
-    fn on_shuffle(&mut self, from: PI, shuffle: Shuffle<PI>, io: &mut impl IO<PI>) {
+    fn on_shuffle(&mut self, from: PI, mut shuffle: Shuffle<PI>, io: &mut impl IO<PI>) {
+        if !self.admits(&shuffle.origin) {
+            return;
+        }
+        shuffle.nodes.retain(|node| self.admits(&node.id));
         if shuffle.ttl.expired() || self.active_view.len() <= 1 {
             let len = shuffle.nodes.len();
             for node in shuffle.nodes {
@@ -817,6 +936,9 @@ where
     fn on_shuffle_reply(&mut self, from: PI, message: ShuffleReply<PI>, io: &mut impl IO<PI>) {
         let mut new_peers = false;
         for node in message.nodes {
+            if !self.admits(&node.id) {
+                continue;
+            }
             new_peers |= self.add_passive(node.id, node.data, io);
         }
         // A peer that refuses our request sends this reply before its
@@ -1103,6 +1225,7 @@ where
                 // keep alive if other peer said to be still alive.
                 RemovalReason::DisconnectReceived { is_alive } => is_alive,
                 // keep alive (only we are removing for now)
+                RemovalReason::NotAdmitted => false,
                 RemovalReason::Random => true,
             };
 
@@ -1261,6 +1384,8 @@ enum RefillLimit {
 
 #[derive(Debug)]
 enum RemovalReason {
+    /// The peer filter does not admit the peer.
+    NotAdmitted,
     /// A peer is removed because the connection was closed ungracefully.
     ConnectionClosed,
     /// A peer is removed because we received a disconnect message.
